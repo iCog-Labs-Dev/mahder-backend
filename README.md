@@ -52,6 +52,31 @@ The system is designed around projects, tasks, micro-tasks, contributors, review
 - Dataset action publishing through RabbitMQ.
 - File upload processing through background queues.
 
+### Image-to-text collection
+
+Create a task with type `image-text`, then upload one image per request to
+`POST /api/workspace/micro-task/:task_id/image` as multipart form data (`file`,
+optional `instruction`, optional `is_test`, optional UUID v4 `upload_id`). Admins
+and the project's manager can upload JPEG, PNG, or WebP files up to 10 MB and 40
+megapixels. Files are decoded before acceptance; animated and corrupt images are
+rejected.
+
+Clients should generate an `upload_id` per selected file and reuse it with the
+same image, instruction, and test setting on every retry. Matching retries return
+the existing microtask, including concurrent requests, without another storage
+upload or activity log. Reusing an ID with different content/settings returns
+409. IDs are scoped to the task and uploader and remain reserved after soft
+deletion. Omitting the ID is supported for older clients but does not provide
+duplicate-safe retries.
+
+Each image becomes an `image` microtask with a private object key. Contributors
+receive signed image URLs and submit answers through the existing
+`POST /api/task-distribution/:task_id/contribute` endpoint using
+`attempts: [{ micro_task_id, text_data_set }]`. Answers are `text` datasets,
+labeled with the task's language and subject to its character limits. Existing
+assignment, qualification, review, retry, and payment rules apply. Run migrations
+before starting the updated API.
+
 ### Task Distribution
 
 - Contributor task assignment and "my tasks" retrieval.
@@ -97,7 +122,7 @@ The system is designed around projects, tasks, micro-tasks, contributors, review
 - Contact-us CRUD.
 - Blog CRUD.
 - SMS service integration.
-- Email service integration through Nodemailer/Gmail.
+- Resend HTTPS email delivery by default, with the Gmail SMTP transport selectable in the environment variable.
 - Notification retrieval for the current user.
 - New-notification count endpoint.
 - Firebase Admin SDK dependency for push-notification support.
@@ -152,7 +177,7 @@ The system is designed around projects, tasks, micro-tasks, contributors, review
 - `CommunicationModule` - blog and contact-us features.
 - `CommonModule` - files, audio helpers, notifications, activity logs, RabbitMQ publishing, pagination, interceptors, and filters.
 - `BaseDataModule` - countries, regions, zones, languages, dialects, organizations, sectors, annotation types, flag types, and rejection types.
-- `StatisticsModule` - super-admin, project, and reviewer reports.
+- `StatisticsModule` - admin, project, and reviewer reports.
 - `CacheModule` - Redis-backed cache utilities and cache clearing.
 - `BackgroundTaskModule` - background consumers and file upload processing.
 - `HealthModule` - service health checks.
@@ -168,7 +193,7 @@ The system is designed around projects, tasks, micro-tasks, contributors, review
 - JWT and Passport
 - CASL/nest-casl dependencies for authorization workflows
 - MinIO/S3-compatible storage with AWS SDK clients
-- Nodemailer and Nest mailer
+- Resend HTTPS API and Nest mailer (optional Gmail SMTP)
 - Firebase Admin SDK
 - Santim Pay integration
 - Swagger/OpenAPI
@@ -215,6 +240,8 @@ The system is designed around projects, tasks, micro-tasks, contributors, review
 4. Configure `.env` using `.env.example` as the variable reference. The example is set up for Docker Compose, so container-to-container URLs use service names such as `postgres`, `redis`, `rabbitmq`, and `minio`. Replace every placeholder secret with a unique local value; do not reuse production credentials.
 
    If you run the API directly on your host with `npm run start:dev`, configure its database, Redis, RabbitMQ, and MinIO URLs to point to services reachable from the host. The Compose file does not publish PostgreSQL, Redis, or RabbitMQ ports to the host.
+
+   Email defaults to `EMAIL_PROVIDER=resend`: set `RESEND_API_KEY` and `EMAIL_FROM` using an address on your verified Resend sending domain. For the existing Gmail transport, set `EMAIL_PROVIDER=smtp`, `EMAIL_USER` and `EMAIL_PASS` (Gmail app password); leave `EMAIL_FROM` empty to use the Gmail account's branded sender. `EMAIL_REPLY_TO` is optional and should be a monitored mailbox. Only the selected provider's credentials are required. Keep these settings backend-only and recreate/restart the backend after changing its environment. Sending is immediate, without an email queue or database migration.
 
 5. Run migrations and seeds.
 
@@ -446,6 +473,7 @@ Never enable demo seeding against a production database.
 ### SMS, Email, or Notification Issues
 
 - Confirm provider credentials and sender settings.
+- For Resend, confirm the sending domain is verified and the backend can reach `https://api.resend.com` over HTTPS. An accepted API request is not an inbox-delivery receipt; check Resend's delivery events for the outcome.
 - Check provider rate limits.
 - Check RabbitMQ configuration for notification publishing.
 - Check logs for failed delivery attempts.

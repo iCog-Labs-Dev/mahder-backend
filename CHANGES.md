@@ -11,6 +11,54 @@ Section 4(b) of the Apache License, Version 2.0.
 The upstream `LICENSE` file is retained unmodified in the repository root.
 Any copyright headers present in upstream source files are preserved.
 
+## 2026-12-17: Configurable application email delivery
+
+- Default application email to Resend's HTTPS API; retain the existing `@nestjs-modules/mailer` Gmail SMTP transport through `EMAIL_PROVIDER=smtp`, loading SMTP and validating its credentials only when selected.
+- Reuse the existing HTML/plain-text templates, with configurable sender/reply-to addresses, bounded network timeouts and safe provider-error messages.
+- Preserve managed-account failure/rollback behavior and expose notification warnings when an existing account's assignment/update succeeds but its email fails.
+- Keep current database records and schema; update email transport checks and environment examples.
+
+## 2026-12-10: Evaluation submission oversight and long text
+
+- Remove the per-question/answer import character cap; retain whole-file and identifier validation.
+- Add creator/admin-only, paginated submission status and read-only named-model rating detail endpoints using existing records, including historical submissions from inactive evaluators.
+- Keep draft scores out of management submission details and avoid changing evaluator review state during management reads.
+- Add full-text CSV ratings export and a clear CSV recommendation when text cannot fit in an Excel export cell.
+
+## 2026-12-05: Multi-metric model evaluation
+
+- Added creator-selected, task-fixed rubric snapshots with six available metrics and independent integer 1–5 scores per model/metric; retain the original scale and records for existing evaluations.
+- Allow active assigned contributors as well as reviewers to evaluate, and provide a paginated anonymous-safe assigned-evaluation list.
+- Validate positive whole-number imported question IDs; simplify CSV/Excel messages and aggregate/export each metric separately with its rating scale.
+- Added an incremental nullable rubric column; retained the two evaluation tables and existing membership structure.
+
+## 2026-12-04: Anonymous model evaluation
+
+- Added the `model-evaluation` task type, two evaluation tables, and a private task-local model-name/version map through an incremental migration preserving existing task-type IDs and data.
+- Added validated UTF-8 CSV/Excel preview and append-only import, stable model keys, immutable original responses, and duplicate-safe transactional imports.
+- Reused active reviewer memberships for independent question reviews; added anonymous shuffled answer tokens, editable drafts, stale-tab/version checks, integer 1–10 ratings, and final/idempotent submissions.
+- Restricted named-model summaries and detailed XLSX exports to the task creator or administrators; aggregate submitted reviews in the database and report rating counts and two-reviewer coverage.
+- Serialize task edits with imports before checking task-type/language immutability.
+
+## 2026-11-19: Duplicate-safe image uploads
+
+- Added persisted upload identifiers scoped to the task and uploader, with a unique index and transaction-scoped locking to prevent duplicates during concurrent retries.
+- Return the existing microtask for matching retries without uploading another object or repeating its activity log; reject identifier reuse with changed content or settings.
+- Added an incremental migration with nullable fields, preserving existing microtasks and datasets.
+
+## 2026-11-12: Image-to-text collection
+
+- Added the `image-text` task type with a transactional migration preserving existing task-type IDs and tasks.
+- Added scoped image-prompt uploads with 10 MB limits, decoded JPEG/PNG/WebP validation, private object storage, transactional activity logs, and failure cleanup.
+- Reused text contribution, reviewer assignment, retry, and payment processing for image prompts; enforced task character limits and task-language labeling.
+- Added signed source-image URLs to contributor, manager, reviewer, and history responses, with idempotent URL signing.
+
+## 2026-10-29: Admin role consolidation
+
+- Standardized authorization, role initialization, seeds, bootstrap tooling, and statistics routes on the single `Admin` role.
+- Added a migration that renames the existing administrator role in place and consolidates duplicate role assignments, permission links, and notification references.
+- Included administrators in role selection and user-management queries so existing and newly created administrator accounts can be managed.
+
 ## Modifications
 
 All changes made in this fork relative to the upstream `mahder-backend` are
@@ -408,6 +456,35 @@ record.
   stale references from summary cards and reviewer progress counts.
 - Bound SMTP connection timeouts and return a clear temporary-unavailable error
   for failed delivery, with credential-free SMTP diagnostics.
+
+## 2026-10-23 - Deployment example cleanup
+
+- Remove the tracked Caddy route example from the repository.
+
+## 2026-10-23 - Production frontend domain
+
+- Set the VPS email-link frontend URL to `https://portal.mahder.ai` and add it to
+  the CORS allowlist alongside the existing frontend domain.
+
+## 2026-10-23 - Backend disk health threshold
+
+- Raise the disk-usage health-check threshold from 50% to 90% so normal shared-VPS
+  storage usage does not incorrectly mark the backend unhealthy.
+- Apply the health-check correction to the deployed backend and verify database
+  and storage health through the live health endpoint.
+
+## 2026-10-26 - Flexible microtask imports
+
+- Accept case-insensitive CSV/XLSX headers, headerless text or numbered rows, and
+  TXT files with one microtask per non-empty line, generating row numbers as needed.
+- Preserve UTF-8 text when reading CSV files and skip blank rows during imports.
+
+## 2026-10-18 - Optional invitation expiry
+
+- Accept omitted or null invitation expiry dates and store them as no expiration,
+  with a migration that makes the existing expiry column nullable.
+- Check expiry and invitation capacity only when the corresponding limit is set;
+  existing dated invitations and positive invitation limits remain enforced.
 
 ## 2026-10-11 - Dataset processing retry-loop hotfix
 

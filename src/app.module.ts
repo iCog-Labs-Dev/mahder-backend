@@ -9,12 +9,10 @@ import { CommunicationModule } from './communication/communication.module';
 import { AuthModule } from './auth/auth.module';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { dataSourceOptions } from 'src/database/data-source';
-import { ConfigModule, ConfigService } from '@nestjs/config';
+import { ConfigModule } from '@nestjs/config';
 import { SmsModule } from './sms/sms.module';
 import { FinanceModule } from './finance/finance.module';
 import { EmailModule } from './email/email.module';
-import { EMAIL_BRAND_NAME } from './email/email.templates';
-import { MailerModule } from '@nestjs-modules/mailer';
 import { HealthModule } from './health/health.module';
 import { LoggerMiddleware } from './middleware/logger.middleware';
 import { TaskDistributionModule } from './task_distribution/task_distribution.module';
@@ -26,8 +24,10 @@ import { BullModule } from '@nestjs/bullmq';
 import { BackgroundTaskModule } from './background_task/background_task.module';
 import * as Joi from 'joi';
 import configuration from './config/configuration';
+import { ModelEvaluationModule } from './model_evaluation/model-evaluation.module';
 @Module({
   imports: [
+    ModelEvaluationModule,
     ConfigModule.forRoot({
       isGlobal: true, //  Makes ConfigModule available in all modules,
       load: [configuration],
@@ -83,8 +83,35 @@ import configuration from './config/configuration';
         MINIO_ACCESS_KEY: Joi.string().required(),
         MINIO_SECRET_KEY: Joi.string().required(),
         MINIO_BUCKET: Joi.string().required(),
-        EMAIL_USER: Joi.string().required(),
-        EMAIL_PASS: Joi.string().required(),
+        EMAIL_PROVIDER: Joi.string().valid('resend', 'smtp').default('resend'),
+        RESEND_API_KEY: Joi.when('EMAIL_PROVIDER', {
+          is: 'resend',
+          then: Joi.string().trim().required(),
+          otherwise: Joi.string().allow('').optional(),
+        }),
+        EMAIL_FROM: Joi.string()
+          .trim()
+          .pattern(/^[^\r\n]+$/)
+          .when('EMAIL_PROVIDER', {
+            is: 'resend',
+            then: Joi.required(),
+            otherwise: Joi.allow(''),
+          }),
+        EMAIL_REPLY_TO: Joi.string()
+          .trim()
+          .email({ tlds: false })
+          .allow('')
+          .optional(),
+        EMAIL_USER: Joi.when('EMAIL_PROVIDER', {
+          is: 'smtp',
+          then: Joi.string().trim().email({ tlds: false }).required(),
+          otherwise: Joi.string().allow('').optional(),
+        }),
+        EMAIL_PASS: Joi.when('EMAIL_PROVIDER', {
+          is: 'smtp',
+          then: Joi.string().required(),
+          otherwise: Joi.string().allow('').optional(),
+        }),
         FRONTEND_URL: Joi.string()
           .uri({ scheme: ['http', 'https'] })
           .required(),
@@ -112,30 +139,6 @@ import configuration from './config/configuration';
       validationOptions: {
         allowUnknown: true,
         abortEarly: true,
-      },
-    }),
-    MailerModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => {
-        const emailUser = configService.getOrThrow<string>('EMAIL_USER');
-
-        return {
-          transport: {
-            service: 'gmail',
-            connectionTimeout: 10000,
-            greetingTimeout: 10000,
-            socketTimeout: 20000,
-            dnsTimeout: 10000,
-            auth: {
-              user: emailUser,
-              pass: configService.getOrThrow<string>('EMAIL_PASS'),
-            },
-          },
-          defaults: {
-            from: `"${EMAIL_BRAND_NAME}" <${emailUser}>`,
-          },
-        };
       },
     }),
     BullModule.forRoot({

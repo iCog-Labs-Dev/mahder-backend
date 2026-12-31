@@ -13,6 +13,8 @@ import {
   UseInterceptors,
   UploadedFile,
   BadRequestException,
+  ConflictException,
+  Logger,
   Res,
   ParseUUIDPipe,
   UploadedFiles,
@@ -56,6 +58,9 @@ import XLSX from 'xlsx';
 import { Response } from 'express';
 import { MicroTaskRto } from '../rto/MicroTask.rto';
 import { ProjectScopeGuard } from 'src/project/guard/ProjectScope.guard';
+import { memoryStorage } from 'multer';
+import { createHash, randomUUID } from 'crypto';
+import { isUUID } from 'class-validator';
 @Controller('workspace/micro-task')
 @ApiTags('MicroTask')
 @UseGuards(JwtAuthGuard, RolesGuard, ProjectScopeGuard)
@@ -69,7 +74,7 @@ export class MicroTaskController {
   ) {}
 
   @Post()
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   async create(@Body() microTaskDto: CreateMicroTaskDto, @Request() req) {
     const microTask = await this.microTaskService.createTextMicroTask({
       ...microTaskDto,
@@ -89,7 +94,7 @@ export class MicroTaskController {
   }
 
   @Post('/:task_id/import_csv')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiParam({ name: 'task_id', type: 'string' })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -158,7 +163,7 @@ export class MicroTaskController {
   }
 
   @Post('/:task_id/import_from_other_task')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiParam({ name: 'task_id', type: 'string' })
   async importFromOtherTask(
     @Param('task_id') task_id: string,
@@ -214,7 +219,7 @@ export class MicroTaskController {
   }
 
   @Get('/:task_id/export_csv')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiParam({ name: 'task_id', type: 'string' })
   @UseInterceptors(FileInterceptor('file', { storage: multerCSVS3Storage }))
   async exportCSV(
@@ -282,8 +287,145 @@ export class MicroTaskController {
     );
   }
 
+  @Post('/:task_id/image')
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: memoryStorage(),
+      limits: { fileSize: 10 * 1024 * 1024, files: 1 },
+    }),
+  )
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file'],
+      properties: {
+        file: { type: 'string', format: 'binary' },
+        upload_id: {
+          type: 'string',
+          format: 'uuid',
+          description: 'Reuse this UUID v4 when retrying the same image upload',
+        },
+        instruction: { type: 'string' },
+        is_test: { type: 'boolean' },
+      },
+    },
+  })
+  async createImageMicroTask(
+    @UploadedFile() file: Express.Multer.File,
+    @Param('task_id', ParseUUIDPipe) taskId: string,
+    @Request() req,
+  ) {
+    if (!file?.size) throw new BadRequestException('Image required');
+    if (
+      req.body.is_test !== undefined &&
+      !['true', 'false', true, false].includes(req.body.is_test)
+    ) {
+      throw new BadRequestException('is_test must be true or false');
+    }
+    if (
+      req.body.instruction !== undefined &&
+      typeof req.body.instruction !== 'string'
+    ) {
+      throw new BadRequestException('instruction must be text');
+    }
+    if (req.body.upload_id !== undefined && !isUUID(req.body.upload_id, '4')) {
+      throw new BadRequestException('upload_id must be a UUID v4');
+    }
+    // Older API clients may omit the ID; dashboard retries always reuse one.
+    const uploadId = (req.body.upload_id || randomUUID()).toLowerCase();
+    const instruction = req.body.instruction || null;
+    const isTest = req.body.is_test === 'true' || req.body.is_test === true;
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([instruction, isTest]))
+      .update('\0')
+      .update(file.buffer)
+      .digest('hex');
+    const key = `images/micro-tasks/${randomUUID()}`;
+    const runner = this.dataSource.createQueryRunner();
+    let uploaded = false;
+    await runner.connect();
+    try {
+      await runner.startTransaction('READ COMMITTED');
+      // A transaction-scoped lock serializes only retries of this upload,
+      // including requests handled by different API instances.
+      const lockId = createHash('sha256')
+        .update(
+          `image-upload:${taskId.toLowerCase()}:${req.user.id}:${uploadId}`,
+        )
+        .digest()
+        .readBigInt64BE()
+        .toString();
+      await runner.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId]);
+      const existing = await runner.manager.findOne(MicroTask, {
+        where: {
+          task_id: taskId,
+          created_by: req.user.id,
+          image_upload_id: uploadId,
+        },
+        withDeleted: true,
+      });
+      if (existing) {
+        if (existing.image_upload_fingerprint !== fingerprint) {
+          throw new ConflictException(
+            'This upload_id was already used with a different image or settings',
+          );
+        }
+        if (existing.deletedAt) {
+          throw new ConflictException('This image upload was already deleted');
+        }
+        await runner.commitTransaction();
+        return existing;
+      }
+      const microTask = await this.microTaskService.createImageMicroTask(
+        {
+          task_id: taskId,
+          file_path: key,
+          created_by: req.user.id,
+          instruction,
+          is_test: isTest,
+          image_upload_id: uploadId,
+          image_upload_fingerprint: fingerprint,
+        },
+        runner,
+      );
+      await this.fileService.uploadMicroTaskImage(key, file.buffer);
+      uploaded = true;
+      await this.activityLogService.create(
+        {
+          user_id: req.user.id,
+          action: ActivityLogActions.CREATE_MICRO_TASK,
+          metadata: 'image',
+          ip: req.ip,
+          user_agent: req.headers['user-agent'],
+          entity_type: ActivityEntityType.MICRO_TASK,
+          entity_id: microTask.id,
+        },
+        runner,
+      );
+      await runner.commitTransaction();
+      return microTask;
+    } catch (error) {
+      if (runner.isTransactionActive) await runner.rollbackTransaction();
+      if (uploaded) {
+        try {
+          await this.fileService.deleteFile(key);
+        } catch {
+          Logger.error(
+            `Failed to clean up image ${key}`,
+            'MicroTaskController',
+          );
+        }
+      }
+      throw error;
+    } finally {
+      await runner.release();
+    }
+  }
+
   @Post('/:task_id/audio')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiParam({ name: 'task_id', type: 'string' })
   @UseInterceptors(
     FileInterceptor('file', {
@@ -366,7 +508,7 @@ export class MicroTaskController {
   }
 
   @Post('/:task_id/audios')
-  @Roles(Role.SUPER_ADMIN, Role.ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiParam({ name: 'task_id', type: 'string' })
   @UseInterceptors(
     FilesInterceptor(
@@ -480,7 +622,7 @@ export class MicroTaskController {
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @UsePipes(new ZodValidationPipe())
   async findPaginate(@Query() searchSchema: GetMicroTasksDto, @Request() req) {
     const page = searchSchema.page;
@@ -500,7 +642,7 @@ export class MicroTaskController {
 
   @Get('all')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @UsePipes(new ZodValidationPipe())
   async findAll(@Request() req) {
     return this.microTaskService.findAll({});
@@ -518,13 +660,7 @@ export class MicroTaskController {
   }
   @Get('task/:id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(
-    Role.ADMIN,
-    Role.SUPER_ADMIN,
-    Role.PROJECT_MANAGER,
-    Role.REVIEWER,
-    Role.CONTRIBUTOR,
-  )
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER, Role.REVIEWER, Role.CONTRIBUTOR)
   // @UsePipes(new ZodValidationPipe())
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
@@ -556,7 +692,7 @@ export class MicroTaskController {
 
   @Get(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @UsePipes(new ZodValidationPipe())
   async findOne(@Param('id') id: string, @Request() req) {
     return this.microTaskService.findOne({ where: { id } });
@@ -564,7 +700,7 @@ export class MicroTaskController {
 
   @Put(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   async update(
     @Param('id') id: string,
     @Body() microTaskData: UpdateMicroTaskDto,
@@ -587,7 +723,7 @@ export class MicroTaskController {
 
   @Delete(':id')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PROJECT_MANAGER)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @UsePipes(new ZodValidationPipe())
   async remove(@Param('id') id: string, @Request() req) {
     return this.microTaskService.remove(id);

@@ -234,7 +234,11 @@ export class TaskDistributionController {
     const user_id = req.user.id;
     const task: TaskMicroTasksResponse =
       await this.getTaskService.getContributorTaskMicroTasks(user_id, task_id);
-    if (task.task_type == taskTypes.AUDIO_TO_TEXT) {
+    if (
+      [taskTypes.AUDIO_TO_TEXT, taskTypes.IMAGE_TO_TEXT].includes(
+        task.task_type,
+      )
+    ) {
       for (const mt of task.contributorMicroTask) {
         mt.file_path = await this.fileService.getPreSignedUrl(mt.file_path);
       }
@@ -308,7 +312,7 @@ export class TaskDistributionController {
 
   @Post()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.PROJECT_MANAGER, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiOperation({ summary: 'Initialize task distribution' })
   @ApiResponse({ status: 201, description: 'Task distribution initialized' })
   @ApiQuery({ name: 'task_id', required: true })
@@ -346,7 +350,7 @@ export class TaskDistributionController {
 
   @Post('reviewer')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.PROJECT_MANAGER, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN, Role.PROJECT_MANAGER)
   @ApiOperation({ summary: 'Initialize task distribution for reviewers ' })
   @ApiResponse({ status: 201, description: 'Task distributed successfully' })
   @ApiQuery({ name: 'task_id', required: true })
@@ -362,7 +366,7 @@ export class TaskDistributionController {
 
   @Post('/re-distribution')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.SUPER_ADMIN)
+  @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Initialize task distribution' })
   @ApiResponse({ status: 201, description: 'Task distribution initialized' })
   async initializeTaskReDistribution() {

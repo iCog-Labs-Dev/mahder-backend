@@ -33,7 +33,11 @@ import { UserService } from 'src/auth/service/User.service';
 import { Role } from 'src/auth/entities/Role.entity';
 import { RoleService } from 'src/auth/service/Role.service';
 import { Role as RoleEnum } from 'src/auth/decorators/roles.enum';
-import { EmailService } from 'src/email/email.service';
+import {
+  EmailService,
+  EMAIL_NOTIFICATION_WARNING,
+  EmailNotificationResult,
+} from 'src/email/email.service';
 import type { AssignmentEmailOptions } from 'src/email/email.service';
 import { randomBytes } from 'crypto';
 import { paginate, PaginatedResult } from 'src/utils/paginate.util';
@@ -54,6 +58,7 @@ import { DataSetStatus } from 'src/utils/constants/DataSetStatus.constant';
 import { FacilitatorContributor } from '../entities/FacilitatorContributor.entity';
 import { TaskPaymentService } from 'src/project/service/TaskPayment.service';
 import { getTaskStatus, TaskStatus } from 'src/utils/MicroTask.util';
+import { createEvaluationRubric } from 'src/model_evaluation/evaluation-rubric';
 export interface ContributorTaskRto extends Task {
   done_count?: number;
   total_count?: number;
@@ -97,17 +102,15 @@ export class TaskService {
   private async sendAssignmentEmailSafely(
     to: string,
     options: AssignmentEmailOptions,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.emailService.sendAssignmentEmail(to, options);
+      return true;
     } catch (error) {
       // A newly generated credential must reach its owner before the
       // surrounding transaction can commit the account and assignment.
       if (options.temporaryPassword) throw error;
-      console.error(
-        `Failed to send assignment email to ${to}:`,
-        error instanceof Error ? error.message : error,
-      );
+      return false;
     }
   }
 
@@ -163,7 +166,26 @@ export class TaskService {
       );
     }
     const manager = queryRunner.manager;
-    const task = manager.create(Task, { ...taskData, created_by: created_by });
+    const { evaluation_metrics, ...details } = taskData;
+    if (evaluation_metrics && taskType.task_type !== 'model-evaluation')
+      throw new BadRequestException(
+        'Evaluation metrics apply only to model-evaluation tasks.',
+      );
+    const task = manager.create(Task, {
+      ...details,
+      created_by,
+      evaluation_rubric:
+        taskType.task_type === 'model-evaluation'
+          ? createEvaluationRubric(
+              evaluation_metrics ?? [
+                'correctness',
+                'clarity',
+                'language_quality',
+                'instruction_following',
+              ],
+            )
+          : null,
+    });
     await manager.save(Task, task);
     if (taskData.minimum_seconds && taskData.maximum_seconds) {
       if (taskData.minimum_seconds > taskData.maximum_seconds) {
@@ -396,10 +418,20 @@ export class TaskService {
     taskData: Partial<Task>,
     queryRunner?: QueryRunner,
   ): Promise<Task | null> {
-    const task = await this.findOne({
-      where: { id },
-      relations: { microTasks: true },
-    });
+    // Serialize task edits with evaluation imports before checking immutability.
+    if (queryRunner) {
+      await queryRunner.manager.findOne(Task, {
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+    }
+    const task = await this.findOne(
+      {
+        where: { id },
+        relations: { microTasks: true },
+      },
+      queryRunner,
+    );
     if (!task) throw new NotFoundException('Task Not Found !');
     if (
       (taskData.language_id && taskData.language_id !== task.language_id) ||
@@ -422,6 +454,20 @@ export class TaskService {
       throw new BadRequestException(
         'Cannot update task type after micro tasks are created',
       );
+    }
+    if (taskData.task_type_id && taskData.task_type_id !== task.task_type_id) {
+      const type = await this.taskTypeService.findOne({
+        where: { id: taskData.task_type_id },
+      });
+      taskData.evaluation_rubric =
+        type?.task_type === 'model-evaluation'
+          ? createEvaluationRubric([
+              'correctness',
+              'clarity',
+              'language_quality',
+              'instruction_following',
+            ])
+          : null;
     }
     if (queryRunner) {
       const manager = queryRunner.manager;
@@ -536,7 +582,7 @@ export class TaskService {
   async assignFacilitator(
     userTask: { email: string; task_id: string },
     queryRunner: QueryRunner,
-  ): Promise<UserTask> {
+  ): Promise<UserTask & EmailNotificationResult> {
     let user: User | null = await this.userService.findOne({
       where: { email: userTask.email },
     });
@@ -582,7 +628,7 @@ export class TaskService {
       },
       queryRunner,
     );
-    await this.sendAssignmentEmailSafely(user.email, {
+    const emailSent = await this.sendAssignmentEmailSafely(user.email, {
       recipientName: [user.first_name, user.middle_name, user.last_name]
         .filter(Boolean)
         .join(' '),
@@ -591,6 +637,9 @@ export class TaskService {
       resourceName: task.name,
       temporaryPassword,
     });
+    if (!emailSent) {
+      return { ...assignedUserTask, email_warning: EMAIL_NOTIFICATION_WARNING };
+    }
     return assignedUserTask;
   }
   /**
@@ -607,7 +656,7 @@ export class TaskService {
   async assignReviewer(
     userTask: { email: string; task_id: string },
     queryRunner: QueryRunner,
-  ): Promise<UserTask> {
+  ): Promise<UserTask & EmailNotificationResult> {
     let user: User | null = await this.userService.findOne({
       where: { email: userTask.email },
     });
@@ -651,7 +700,7 @@ export class TaskService {
       },
       queryRunner,
     );
-    await this.sendAssignmentEmailSafely(user.email, {
+    const emailSent = await this.sendAssignmentEmailSafely(user.email, {
       recipientName: [user.first_name, user.middle_name, user.last_name]
         .filter(Boolean)
         .join(' '),
@@ -660,6 +709,9 @@ export class TaskService {
       resourceName: task.name,
       temporaryPassword,
     });
+    if (!emailSent) {
+      return { ...assignedUserTask, email_warning: EMAIL_NOTIFICATION_WARNING };
+    }
     return assignedUserTask;
   }
   /**
@@ -1003,7 +1055,7 @@ export class TaskService {
   async flagUserTask(
     userTask: Partial<UserTask>,
     queryRunner?: QueryRunner,
-  ): Promise<UserTask | null> {
+  ): Promise<(UserTask & EmailNotificationResult) | null> {
     const userTaskBefore: UserTask | null = await this.userTaskService.findOne({
       where: { task_id: userTask.task_id, user_id: userTask.user_id },
       relations: { task: true, user: true },
@@ -1033,11 +1085,13 @@ export class TaskService {
           .join(' '),
         userTaskBefore.task.name,
       );
-    } catch (error) {
-      console.error(
-        `Failed to send task flag email to ${userTaskBefore.user.email}:`,
-        error instanceof Error ? error.message : error,
-      );
+    } catch {
+      if (flaggedUserTask) {
+        return {
+          ...flaggedUserTask,
+          email_warning: EMAIL_NOTIFICATION_WARNING,
+        };
+      }
     }
 
     return flaggedUserTask;
